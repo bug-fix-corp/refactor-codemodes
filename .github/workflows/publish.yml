@@ -1,5 +1,4 @@
 name: Publish to npm
-
 on:
   push:
     tags:
@@ -39,7 +38,6 @@ jobs:
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           npm version "$TAG_VERSION" --no-git-tag-version --allow-same-version
-
       - name: Publish to npm with provenance
         run: npm publish --provenance --access public
         env:
