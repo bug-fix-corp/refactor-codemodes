@@ -9,8 +9,8 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "refactor-codemodes": "./bin/cli.js",
-    "codemod": "./bin/cli.js"
+    "refactor-codemodes": "bin/cli.js",
+    "codemod": "bin/cli.js"
   },
   "files": [
     "bin/",
@@ -50,8 +50,7 @@
   },
   "license": "MIT",
   "publishConfig": {
-    "access": "public",
-    "provenance": true
+    "access": "public"
   },
   "engines": {
     "node": ">=20.0.0"

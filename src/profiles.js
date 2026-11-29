@@ -26,11 +26,102 @@ export const FLAVORS = [
 
 export const FRAMEWORKS = [
   { id: 'none', label: 'None (Vanilla / DOM / Standard JS)', extraExtensions: [] },
+  { id: 'lit', label: 'LitElement / Lit Web Components', extraExtensions: [] },
   { id: 'react', label: 'React', extraExtensions: ['.jsx', '.tsx'] },
   { id: 'vue', label: 'Vue', extraExtensions: [] },
   { id: 'svelte', label: 'Svelte', extraExtensions: [] },
   { id: 'node', label: 'Node.js Backend', extraExtensions: [] },
 ];
+
+/**
+ * Recommended top-to-bottom execution order across all built-in codemods:
+ *   1. Module format & multi-file architectural decomposition
+ *   2. Cross-file barrel & subpath import resolution
+ *   3. Class encapsulation & LitElement component upgrades
+ *   4. ESNext syntax, null-safety, runtime, async, control-flow & DOM optimizations
+ *   5. Final import deduplication, unused-import pruning & file layout standardization
+ */
+export const PIPELINE_ORDER = [
+  // 1. Module format & architectural file organization
+  'commonjs-to-esm',
+  'break-circular-imports',
+  'one-class-per-file',
+  'one-function-per-file',
+  'named-exports-over-default',
+  'match-filename-to-export',
+
+  // 2. Barrel & library import resolution
+  'lit-barrel-tag-imports',
+  'fix-barrel-imports',
+  'subpath-library-imports',
+  'remove-unused-barrels',
+  'privatize-internal-exports',
+
+  // 3. Class hygiene & LitElement Web Components
+  'extract-stateless-helpers',
+  'encapsulate-private-members',
+  'lit-extract-static-styles',
+  'lit-boolean-attributes',
+
+  // 4. Syntax, null-safety, runtime, async, control-flow & DOM
+  'dead-code-cleanup',
+  'var-to-const-let',
+  'optional-chaining',
+  'nullish-coalescing',
+  'logical-assignment',
+  'destructuring-access',
+  'object-shorthand',
+  'object-array-spread',
+  'template-literals',
+  'modern-builtins',
+  'array-method-optimizations',
+  'hoist-allocations',
+  'foreach-to-for-of',
+  'promises-to-async-await',
+  'remove-redundant-async',
+  'parallelize-awaits',
+  'guard-clauses',
+  'simplify-boolean-expressions',
+  'dom-optimizations',
+
+  // 5. Final import hygiene & structure
+  'dedupe-imports',
+  'remove-unused-imports',
+  'standardize-file-structure',
+];
+
+/**
+ * Structural / file-splitting / file-renaming / opinionated rules that are listed in
+ * `codemods.config.js` as `enabled: false` by default so users opt in intentionally.
+ */
+export const OPT_IN_RULES = new Set([
+  'commonjs-to-esm',
+  'one-class-per-file',
+  'one-function-per-file',
+  'named-exports-over-default',
+  'match-filename-to-export',
+  'remove-unused-barrels',
+  'privatize-internal-exports',
+  'extract-stateless-helpers',
+  'encapsulate-private-members',
+  'foreach-to-for-of',
+  'promises-to-async-await',
+  'guard-clauses',
+  'standardize-file-structure',
+]);
+
+/**
+ * Sort codemod descriptors according to `PIPELINE_ORDER`, placing any custom user rules after.
+ */
+export function sortCodemodsByPipelineOrder(codemods) {
+  const rank = new Map(PIPELINE_ORDER.map((slug, idx) => [slug, idx]));
+  return [...codemods].sort((a, b) => {
+    const rA = rank.has(a.slug) ? rank.get(a.slug) : 10_000;
+    const rB = rank.has(b.slug) ? rank.get(b.slug) : 10_000;
+    if (rA !== rB) return rA - rB;
+    return a.slug.localeCompare(b.slug);
+  });
+}
 
 /**
  * Compute default file extensions for a given `{ flavor, framework }` pair.
@@ -87,7 +178,7 @@ export function isCodemodCompatible(codemod, { flavor = 'vanilla', framework = '
  */
 export function detectProjectDefaults(projectRoot) {
   const absRoot = path.resolve(projectRoot);
-  let target = fs.existsSync(path.join(absRoot, 'src')) ? './src' : '.';
+  const target = fs.existsSync(path.join(absRoot, 'src')) ? './src' : '.';
   let flavor = 'vanilla';
   let framework = 'none';
   let isESMPackage = false;
@@ -120,7 +211,9 @@ export function detectProjectDefaults(projectRoot) {
     flavor = 'vanilla';
   }
 
-  if ('react' in allDeps || 'next' in allDeps || 'preact' in allDeps) {
+  if ('lit-element' in allDeps || 'lit' in allDeps || 'lit-html' in allDeps) {
+    framework = 'lit';
+  } else if ('react' in allDeps || 'next' in allDeps || 'preact' in allDeps) {
     framework = 'react';
   } else if ('vue' in allDeps || 'nuxt' in allDeps) {
     framework = 'vue';

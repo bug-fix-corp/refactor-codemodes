@@ -4,6 +4,7 @@ export {
   loadAvailableCodemods,
   collectTargetFiles,
   normalizeRulesConfig,
+  writeErrorLog,
 } from './runner.js';
 export { initConfigCommand, renderConfigFile } from './init.js';
 export {

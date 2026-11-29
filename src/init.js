@@ -4,9 +4,11 @@ import readline from 'node:readline/promises';
 import {
   FLAVORS,
   FRAMEWORKS,
+  OPT_IN_RULES,
   detectProjectDefaults,
   getExtensionsForProfile,
   isCodemodCompatible,
+  sortCodemodsByPipelineOrder,
 } from './profiles.js';
 import { loadAvailableCodemods } from './runner.js';
 
@@ -23,9 +25,12 @@ export function renderConfigFile({
   const extensions = getExtensionsForProfile(flavor, framework);
   const exportPrefix = isESMPackage ? 'export default' : 'module.exports =';
 
+  const orderedCodemods = sortCodemodsByPipelineOrder(codemods);
   const ruleBlocks = [];
-  for (const mod of codemods) {
+  for (const mod of orderedCodemods) {
     const compat = isCodemodCompatible(mod, { flavor, framework });
+    const isOptIn = mod.defaultEnabled === false || OPT_IN_RULES.has(mod.slug);
+    const enabledByDefault = compat.compatible && !isOptIn;
     const defaultOpts = { ...(mod.defaultOptions ?? {}) };
     if (mod.slug === 'fix-barrel-imports' && flavor === 'typescript') {
       defaultOpts.includeExtension = false;
@@ -39,10 +44,12 @@ export function renderConfigFile({
       lines.push(`    // ${mod.description}`);
     }
     if (!compat.compatible) {
-      lines.push(`    // Disabled by default (${compat.reason})`);
+      lines.push(`    // Disabled (${compat.reason})`);
+    } else if (isOptIn) {
+      lines.push('    // Opt-in architectural / structural rule');
     }
     lines.push(`    '${mod.slug}': {`);
-    lines.push(`      enabled: ${compat.compatible},`);
+    lines.push(`      enabled: ${enabledByDefault},`);
     lines.push(...optLines);
     lines.push('    },');
     ruleBlocks.push(lines.join('\n'));

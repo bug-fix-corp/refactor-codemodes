@@ -7,6 +7,7 @@ import {
   loadAvailableCodemods,
   normalizeRulesConfig,
   runCodemods,
+  writeErrorLog,
 } from '../src/runner.js';
 import { initConfigCommand } from '../src/init.js';
 import { isCodemodCompatible } from '../src/profiles.js';
@@ -31,7 +32,8 @@ Options:
   -t, --target <path>   Override target directory or file path
   -o, --only <names>    Run only specific codemod(s), comma-separated (e.g. optional-chaining)
       --flavor <name>   JS flavor ('vanilla' | 'esm' | 'commonjs' | 'typescript')
-      --framework <fw>  Framework ('none' | 'react' | 'vue' | 'svelte' | 'node')
+      --framework <fw>  Framework ('none' | 'lit' | 'react' | 'vue' | 'svelte' | 'node')
+      --cache           Enable SHA-256 content cache (.codemod-cache.json) for single-file runs
   -c, --config <path>   Path to config file (default: ./codemods.config.js)
   -y, --yes             Skip interactive prompts in \`init\` and use detected defaults/flags
   -f, --force           Overwrite existing codemods.config.js during \`init\`
@@ -106,6 +108,7 @@ async function main() {
       only: { type: 'string', short: 'o' },
       flavor: { type: 'string' },
       framework: { type: 'string' },
+      cache: { type: 'boolean', default: false },
       config: { type: 'string', short: 'c' },
       yes: { type: 'boolean', short: 'y', default: false },
       force: { type: 'boolean', short: 'f', default: false },
@@ -197,6 +200,8 @@ async function main() {
     only: onlyList,
     flavor: values.flavor,
     framework: values.framework,
+    cache: values.cache || undefined,
+    errorLog: config.errorLog ?? 'codemod-errors.log',
     write: values.write,
     color: useColor,
   });
@@ -210,29 +215,60 @@ async function main() {
   );
   console.log(`Scanned ${summary.scannedCount} file(s).\n`);
 
-  if (summary.changedCount === 0) {
+  if (summary.changedCount > 0) {
+    for (const item of summary.results) {
+      console.log(item.diff);
+      console.log('');
+    }
+
+    if (summary.write) {
+      console.log(c('32;1', `Updated ${summary.changedCount} file(s) on disk.`));
+    } else {
+      console.log(
+        c(
+          '33;1',
+          `${summary.changedCount} file(s) would be updated. Re-run with --write to apply changes.`
+        )
+      );
+    }
+  } else if (summary.errors.length === 0) {
     console.log(c('32', 'No refactoring changes needed. Everything looks clean!'));
-    return;
   }
 
-  for (const item of summary.results) {
-    console.log(item.diff);
-    console.log('');
-  }
-
-  if (summary.write) {
-    console.log(c('32;1', `Updated ${summary.changedCount} file(s) on disk.`));
-  } else {
-    console.log(
-      c(
-        '33;1',
-        `${summary.changedCount} file(s) would be updated. Re-run with --write to apply changes.`
-      )
+  if (summary.errors.length > 0) {
+    console.error('');
+    console.error(
+      c('31;1', `Encountered ${summary.errors.length} error(s) during refactoring (failed files were left untouched):`)
     );
+    for (const err of summary.errors) {
+      const where = err.relativePath || err.filePath || err.phase;
+      console.error(`  - [${err.rule}] ${where}: ${err.message}`);
+    }
+    if (summary.errorLogPath) {
+      const relLog = path.relative(process.cwd(), summary.errorLogPath) || 'codemod-errors.log';
+      console.error(c('33', `Full stack traces written to: ${relLog}`));
+    }
+    process.exitCode = 1;
   }
 }
 
 main().catch((err) => {
   console.error(`\x1b[31mError:\x1b[0m ${err.message}`);
+  try {
+    const logPath = writeErrorLog(path.resolve(process.cwd(), 'codemod-errors.log'), [
+      {
+        timestamp: new Date().toISOString(),
+        rule: 'cli',
+        phase: 'startup',
+        filePath: null,
+        relativePath: null,
+        message: err?.message ?? String(err),
+        stack: err?.stack ?? String(err),
+      },
+    ]);
+    console.error(`Full error details written to: ${path.relative(process.cwd(), logPath) || 'codemod-errors.log'}`);
+  } catch {
+    // Ignore log write failure on read-only fs
+  }
   process.exitCode = 1;
 });

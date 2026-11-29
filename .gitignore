@@ -1,2 +1,4 @@
 node_modules/
 coverage/
+.codemod-cache.json
+codemod-errors.log

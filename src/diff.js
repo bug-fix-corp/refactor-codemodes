@@ -17,7 +17,6 @@ function computeLineOps(oldLines, newLines) {
   const m = oldLines.length;
   const n = newLines.length;
 
-  // Trim identical prefix and suffix to keep DP matrix small even on large files
   let start = 0;
   while (start < m && start < n && oldLines[start] === newLines[start]) {
     start++;
@@ -94,10 +93,10 @@ function computeLineOps(oldLines, newLines) {
 }
 
 /**
- * Format a unified diff between `before` and `after` strings.
+ * Format a unified diff between `before` (or `null` if created) and `after` (or `null` if deleted).
  * @param {string} filePath
- * @param {string} before
- * @param {string} after
+ * @param {string | null} before
+ * @param {string | null} after
  * @param {{ context?: number, color?: boolean, appliedRules?: string[] }} [options]
  * @returns {string}
  */
@@ -108,11 +107,37 @@ export function formatUnifiedDiff(filePath, before, after, options = {}) {
   const color = options.color ?? Boolean(process.stdout.isTTY);
   const c = (code, text) => (color ? `${code}${text}${COLORS.reset}` : text);
 
+  const ruleTag =
+    options.appliedRules && options.appliedRules.length > 0
+      ? ` ${c(COLORS.yellow, `[${options.appliedRules.join(' -> ')}]`)}`
+      : '';
+
+  if (before === null && after !== null) {
+    const newLines = after.split(/\r?\n/);
+    const out = [
+      `${c(COLORS.bold, '--- /dev/null')}${ruleTag}`,
+      `${c(COLORS.bold, `+++ b/${filePath}`)}`,
+      c(COLORS.cyan, `@@ -0,0 +1,${newLines.length} @@`),
+      ...newLines.map((line) => c(COLORS.green, `+${line}`)),
+    ];
+    return out.join('\n');
+  }
+
+  if (before !== null && after === null) {
+    const oldLines = before.split(/\r?\n/);
+    const out = [
+      `${c(COLORS.bold, `--- a/${filePath}`)}${ruleTag}`,
+      `${c(COLORS.bold, '+++ /dev/null')}`,
+      c(COLORS.cyan, `@@ -1,${oldLines.length} +0,0 @@`),
+      ...oldLines.map((line) => c(COLORS.red, `-${line}`)),
+    ];
+    return out.join('\n');
+  }
+
   const oldLines = before.split(/\r?\n/);
   const newLines = after.split(/\r?\n/);
   const ops = computeLineOps(oldLines, newLines);
 
-  // Group changed indices into hunks with surrounding context
   const changedIndices = [];
   ops.forEach((op, idx) => {
     if (op.type !== 'equal') changedIndices.push(idx);
@@ -137,11 +162,6 @@ export function formatUnifiedDiff(filePath, before, after, options = {}) {
     }
   }
   hunks.push(current);
-
-  const ruleTag =
-    options.appliedRules && options.appliedRules.length > 0
-      ? ` ${c(COLORS.yellow, `[${options.appliedRules.join(' -> ')}]`)}`
-      : '';
 
   const out = [
     `${c(COLORS.bold, `--- a/${filePath}`)}${ruleTag}`,

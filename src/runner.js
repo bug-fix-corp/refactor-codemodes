@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -6,6 +7,7 @@ import { formatUnifiedDiff } from './diff.js';
 import { getExtensionsForProfile, isCodemodCompatible } from './profiles.js';
 
 const DEFAULT_EXTENSIONS = ['.js', '.mjs', '.cjs'];
+const RESOLVABLE_EXTENSIONS = ['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts'];
 const DEFAULT_IGNORE = [
   'node_modules',
   '.git',
@@ -76,11 +78,13 @@ export async function loadAvailableCodemods(codemodsDir) {
   const registry = new Map();
   if (!fs.existsSync(absDir)) return registry;
 
-  const entries = fs.readdirSync(absDir, { withFileTypes: true });
+  const entries = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name)
+  );
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     if (!entry.name.endsWith('.js') && !entry.name.endsWith('.mjs')) continue;
-    if (entry.name.startsWith('_')) continue; // skip templates/helpers like `_template.js`
+    if (entry.name.startsWith('_')) continue;
 
     const fullPath = path.join(absDir, entry.name);
     const slug = entry.name.replace(/\.(m?js)$/, '');
@@ -98,9 +102,12 @@ export async function loadAvailableCodemods(codemodsDir) {
 }
 
 /**
- * Recursively collect target JavaScript files while respecting ignore patterns.
+ * Recursively collect target JavaScript/TypeScript files while respecting ignore patterns.
  */
-export function collectTargetFiles(targetPaths, { extensions = DEFAULT_EXTENSIONS, ignore = DEFAULT_IGNORE } = {}) {
+export function collectTargetFiles(
+  targetPaths,
+  { extensions = DEFAULT_EXTENSIONS, ignore = DEFAULT_IGNORE } = {}
+) {
   const extSet = new Set(extensions);
   const ignoreSet = new Set(ignore);
   const discovered = new Set();
@@ -147,37 +154,32 @@ export function collectTargetFiles(targetPaths, { extensions = DEFAULT_EXTENSION
   const roots = Array.isArray(targetPaths) ? targetPaths : [targetPaths];
   for (const root of roots) {
     const absRoot = path.resolve(root);
-    const rootBase = fs.existsSync(absRoot) && fs.statSync(absRoot).isDirectory()
-      ? absRoot
-      : path.dirname(absRoot);
+    const rootBase =
+      fs.existsSync(absRoot) && fs.statSync(absRoot).isDirectory()
+        ? absRoot
+        : path.dirname(absRoot);
     walk(absRoot, rootBase);
   }
 
   return Array.from(discovered).sort();
 }
 
+function sha256(text) {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
+
 /**
- * Execute active codemods on a project.
- *
- * @param {{
- *   config?: object,
- *   configDir?: string,
- *   codemodsDir?: string,
- *   target?: string | string[],
- *   only?: string[],
- *   write?: boolean,
- *   color?: boolean,
- * }} params
+ * Execute active codemods on a project using a virtual filesystem overlay.
  */
 export async function runCodemods(params = {}) {
   const configDir = params.configDir ?? process.cwd();
   const config = params.config ?? {};
   const codemodsDir =
-    params.codemodsDir ??
-    path.resolve(configDir, config.codemodsDir ?? './codemods');
+    params.codemodsDir ?? path.resolve(configDir, config.codemodsDir ?? './codemods');
 
   const flavor = params.flavor ?? config.flavor ?? 'vanilla';
   const framework = params.framework ?? config.framework ?? 'none';
+  const useCache = Boolean(params.cache ?? config.cache ?? false);
 
   const rawTargets = params.target ?? config.target ?? './src';
   const targetList = (Array.isArray(rawTargets) ? rawTargets : [rawTargets]).map((t) =>
@@ -190,7 +192,6 @@ export async function runCodemods(params = {}) {
   const available = await loadAvailableCodemods(codemodsDir);
   const configuredRules = normalizeRulesConfig(config.rules);
 
-  // Filter active rules (supporting `--only rule1,rule2` CLI override & flavor/framework compatibility)
   const onlySet = params.only && params.only.length > 0 ? new Set(params.only) : null;
   const activeRules = [];
   const skippedRules = [];
@@ -208,7 +209,7 @@ export async function runCodemods(params = {}) {
       );
       activeRules.push({
         codemod: mod,
-        options: existingCfg?.options ?? {},
+        options: { ...(mod.defaultOptions ?? {}), ...(existingCfg?.options ?? {}) },
       });
     }
   } else {
@@ -227,101 +228,311 @@ export async function runCodemods(params = {}) {
       }
       activeRules.push({
         codemod: mod,
-        options: rule.options,
+        options: { ...(mod.defaultOptions ?? {}), ...rule.options },
       });
     }
   }
 
-  const files = collectTargetFiles(targetList, { extensions, ignore });
+  const initialFiles = collectTargetFiles(targetList, { extensions, ignore });
 
-  // Virtual file overlay so chained/cross-file codemods see up-to-date contents even in dry-run mode
-  const originalContents = new Map();
-  const workingContents = new Map();
-  const appliedRulesByFile = new Map();
+  // Virtual filesystem state
+  const originalContents = new Map(); // absPath -> string (files that existed on disk initially)
+  const workingContents = new Map(); // absPath -> string (live virtual content)
+  const activeFileSet = new Set(initialFiles); // files currently in target working set
+  const createdFiles = new Set(); // files newly created during pipeline (not on disk initially)
+  const deletedFiles = new Set(); // files marked deleted during pipeline
+  const appliedRulesByFile = new Map(); // absPath -> string[]
+  const sharedCache = new Map();
 
-  for (const filePath of files) {
+  function recordAppliedRule(absPath, ruleName) {
+    if (!ruleName) return;
+    if (!appliedRulesByFile.has(absPath)) {
+      appliedRulesByFile.set(absPath, []);
+    }
+    const arr = appliedRulesByFile.get(absPath);
+    if (arr[arr.length - 1] !== ruleName) {
+      arr.push(ruleName);
+    }
+  }
+
+  function invalidateCachesForFile(absPath) {
+    sharedCache.get('barrel:moduleAnalysis')?.delete(absPath);
+    sharedCache.get('project:astCache')?.delete(absPath);
+  }
+
+  for (const filePath of initialFiles) {
     const content = fs.readFileSync(filePath, 'utf8');
     originalContents.set(filePath, content);
     workingContents.set(filePath, content);
     appliedRulesByFile.set(filePath, []);
   }
 
-  const projectContext = {
-    rootDir: configDir,
-    env: { flavor, framework },
-    allFiles: files,
-    cache: new Map(),
-    fileExists(absPath) {
-      const resolved = path.resolve(absPath);
-      if (workingContents.has(resolved)) return true;
-      try {
-        return fs.statSync(resolved).isFile();
-      } catch {
-        return false;
+  // Optional content-hash cache for pure single-file pipelines
+  const hasCrossFileRules = activeRules.some(
+    ({ codemod }) =>
+      Boolean(codemod.crossFile) ||
+      typeof codemod.setup === 'function' ||
+      typeof codemod.teardown === 'function'
+  );
+  const cacheFilePath = path.join(configDir, '.codemod-cache.json');
+  const pipelineSignature = sha256(
+    JSON.stringify({
+      flavor,
+      framework,
+      rules: activeRules.map(({ codemod, options }) => [codemod.name, options]),
+    })
+  );
+  let diskCache = {};
+  if (useCache && !hasCrossFileRules && fs.existsSync(cacheFilePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8'));
+      if (parsed.signature === pipelineSignature && parsed.files) {
+        diskCache = parsed.files;
       }
-    },
-    readFile(absPath) {
-      const resolved = path.resolve(absPath);
-      if (workingContents.has(resolved)) {
-        return workingContents.get(resolved);
-      }
-      try {
-        const diskContent = fs.readFileSync(resolved, 'utf8');
-        workingContents.set(resolved, diskContent);
-        return diskContent;
-      } catch {
-        return null;
-      }
-    },
-  };
-
-  // Run codemods in configured pipeline order (like Rails middleware/initializers)
-  for (const { codemod, options } of activeRules) {
-    if (typeof codemod.setup === 'function') {
-      const setupApi = astToolkit.createFileApi({ flavor, framework });
-      await codemod.setup({ options, api: setupApi, project: projectContext });
+    } catch {
+      diskCache = {};
     }
+  }
 
-    for (const filePath of files) {
-      const before = workingContents.get(filePath);
-      const fileApi = astToolkit.createFileApi({ filePath, flavor, framework });
-      const result = await codemod.transform({
-        filePath,
-        source: before,
-        options,
-        api: fileApi,
-        project: projectContext,
-      });
+  function createProjectView(currentRuleName) {
+    const view = {
+      rootDir: configDir,
+      env: { flavor, framework },
+      cache: sharedCache,
 
-      if (typeof result === 'string' && result !== before) {
-        workingContents.set(filePath, result);
-        appliedRulesByFile.get(filePath).push(codemod.name);
-        // Clear cached module analysis if a file mutated mid-pipeline
-        projectContext.cache.get('barrel:moduleAnalysis')?.delete(filePath);
+      get allFiles() {
+        return Array.from(activeFileSet).sort();
+      },
+
+      fileExists(absPath) {
+        const resolved = path.resolve(absPath);
+        if (deletedFiles.has(resolved)) return false;
+        if (workingContents.has(resolved)) return true;
+        try {
+          return fs.statSync(resolved).isFile();
+        } catch {
+          return false;
+        }
+      },
+
+      readFile(absPath) {
+        const resolved = path.resolve(absPath);
+        if (deletedFiles.has(resolved)) return null;
+        if (workingContents.has(resolved)) {
+          return workingContents.get(resolved);
+        }
+        try {
+          const diskContent = fs.readFileSync(resolved, 'utf8');
+          if (!originalContents.has(resolved) && !createdFiles.has(resolved)) {
+            originalContents.set(resolved, diskContent);
+          }
+          workingContents.set(resolved, diskContent);
+          return diskContent;
+        } catch {
+          return null;
+        }
+      },
+
+      writeFile(absPath, content) {
+        const resolved = path.resolve(absPath);
+        const existedOnDisk = originalContents.has(resolved) || fs.existsSync(resolved);
+        if (!existedOnDisk && !originalContents.has(resolved)) {
+          createdFiles.add(resolved);
+        } else if (existedOnDisk && !originalContents.has(resolved)) {
+          originalContents.set(resolved, fs.readFileSync(resolved, 'utf8'));
+        }
+        const prev = deletedFiles.has(resolved) ? null : workingContents.get(resolved);
+        deletedFiles.delete(resolved);
+        workingContents.set(resolved, content);
+        activeFileSet.add(resolved);
+        if (prev !== content) {
+          recordAppliedRule(resolved, currentRuleName);
+          invalidateCachesForFile(resolved);
+        }
+      },
+
+      createFile(absPath, content) {
+        view.writeFile(absPath, content);
+      },
+
+      deleteFile(absPath) {
+        const resolved = path.resolve(absPath);
+        if (!originalContents.has(resolved) && !createdFiles.has(resolved) && fs.existsSync(resolved)) {
+          originalContents.set(resolved, fs.readFileSync(resolved, 'utf8'));
+        }
+        workingContents.delete(resolved);
+        activeFileSet.delete(resolved);
+        if (createdFiles.has(resolved)) {
+          createdFiles.delete(resolved);
+          deletedFiles.delete(resolved);
+        } else {
+          deletedFiles.add(resolved);
+          recordAppliedRule(resolved, currentRuleName);
+        }
+        invalidateCachesForFile(resolved);
+      },
+
+      moveFile(fromAbs, toAbs, newContent) {
+        const resolvedFrom = path.resolve(fromAbs);
+        const resolvedTo = path.resolve(toAbs);
+        if (resolvedFrom === resolvedTo) {
+          if (typeof newContent === 'string') view.writeFile(resolvedTo, newContent);
+          return;
+        }
+        const content = typeof newContent === 'string' ? newContent : view.readFile(resolvedFrom);
+        if (content == null) return;
+        view.deleteFile(resolvedFrom);
+        view.createFile(resolvedTo, content);
+      },
+
+      resolveImport(fromFile, specifier) {
+        if (!specifier || (!specifier.startsWith('./') && !specifier.startsWith('../'))) {
+          return null;
+        }
+        const baseAbs = path.resolve(path.dirname(fromFile), specifier);
+        if (view.fileExists(baseAbs)) return baseAbs;
+        for (const ext of RESOLVABLE_EXTENSIONS) {
+          if (view.fileExists(baseAbs + ext)) return baseAbs + ext;
+        }
+        for (const ext of RESOLVABLE_EXTENSIONS) {
+          const idx = path.join(baseAbs, `index${ext}`);
+          if (view.fileExists(idx)) return idx;
+        }
+        return null;
+      },
+
+      toImportPath(fromFile, toFile, includeExtension = flavor !== 'typescript') {
+        let rel = path.relative(path.dirname(fromFile), toFile).split(path.sep).join('/');
+        if (!includeExtension) {
+          for (const ext of RESOLVABLE_EXTENSIONS) {
+            if (rel.endsWith(ext)) {
+              rel = rel.slice(0, -ext.length);
+              break;
+            }
+          }
+        }
+        if (!rel.startsWith('./') && !rel.startsWith('../')) {
+          rel = `./${rel}`;
+        }
+        return rel;
+      },
+    };
+
+    return view;
+  }
+
+  // Filter out cache-hit clean files when cache is active on single-file runs
+  const skippedByCache = new Set();
+  if (useCache && !hasCrossFileRules) {
+    for (const filePath of initialFiles) {
+      const contentHash = sha256(originalContents.get(filePath));
+      if (diskCache[filePath] === contentHash) {
+        skippedByCache.add(filePath);
       }
     }
   }
 
+  // Execute codemods in configured pipeline order (isolating per-file / per-hook errors)
+  const failFast = Boolean(params.failFast ?? config.failFast ?? false);
+  const errors = [];
+
+  function recordError(ruleName, phase, filePath, err) {
+    if (failFast) throw err;
+    const relPath = filePath
+      ? path.relative(configDir, filePath).split(path.sep).join('/')
+      : null;
+    errors.push({
+      timestamp: new Date().toISOString(),
+      rule: ruleName,
+      phase,
+      filePath: filePath ?? null,
+      relativePath: relPath,
+      message: err?.message ?? String(err),
+      stack: err?.stack ?? String(err),
+    });
+  }
+
+  for (const { codemod, options } of activeRules) {
+    const projectView = createProjectView(codemod.name);
+    const baseApi = astToolkit.createFileApi({ flavor, framework });
+
+    if (typeof codemod.setup === 'function') {
+      try {
+        await codemod.setup({ options, api: baseApi, project: projectView });
+      } catch (err) {
+        recordError(codemod.name, 'setup', null, err);
+        continue;
+      }
+    }
+
+    if (typeof codemod.transform === 'function') {
+      const snapshotFiles = projectView.allFiles;
+      for (const filePath of snapshotFiles) {
+        if (skippedByCache.has(filePath)) continue;
+        if (deletedFiles.has(filePath)) continue;
+
+        const before = workingContents.get(filePath);
+        if (typeof before !== 'string') continue;
+
+        const fileApi = astToolkit.createFileApi({ filePath, flavor, framework });
+        try {
+          const result = await codemod.transform({
+            filePath,
+            source: before,
+            options,
+            api: fileApi,
+            project: projectView,
+          });
+
+          if (typeof result === 'string' && result !== before && !deletedFiles.has(filePath)) {
+            projectView.writeFile(filePath, result);
+          }
+        } catch (err) {
+          recordError(codemod.name, 'transform', filePath, err);
+        }
+      }
+    }
+
+    if (typeof codemod.teardown === 'function') {
+      try {
+        await codemod.teardown({ options, api: baseApi, project: projectView });
+      } catch (err) {
+        recordError(codemod.name, 'teardown', null, err);
+      }
+    }
+  }
+
+  // Collect all modified, created, and deleted files
+  const candidatePaths = new Set([
+    ...originalContents.keys(),
+    ...workingContents.keys(),
+    ...deletedFiles,
+  ]);
+  const sortedPaths = Array.from(candidatePaths).sort();
+
   const results = [];
-  for (const filePath of files) {
-    const before = originalContents.get(filePath);
-    const after = workingContents.get(filePath);
+  for (const filePath of sortedPaths) {
+    const before = originalContents.has(filePath) ? originalContents.get(filePath) : null;
+    const after = deletedFiles.has(filePath)
+      ? null
+      : workingContents.has(filePath)
+        ? workingContents.get(filePath)
+        : null;
+
     if (before === after) continue;
 
+    const status = before === null ? 'created' : after === null ? 'deleted' : 'modified';
     const relPath = path.relative(configDir, filePath).split(path.sep).join('/');
-    const appliedRules = appliedRulesByFile.get(filePath);
+    const appliedRules = appliedRulesByFile.get(filePath) ?? [];
     const diff = formatUnifiedDiff(relPath, before, after, {
       color: params.color,
       appliedRules,
     });
 
-    if (params.write) {
-      fs.writeFileSync(filePath, after, 'utf8');
-    }
-
     results.push({
       filePath,
       relativePath: relPath,
+      status,
       before,
       after,
       appliedRules,
@@ -329,14 +540,100 @@ export async function runCodemods(params = {}) {
     });
   }
 
+  if (params.write) {
+    // 1. Delete removed files first (helps case-insensitive renames too)
+    for (const item of results) {
+      if (item.status === 'deleted' && fs.existsSync(item.filePath)) {
+        fs.unlinkSync(item.filePath);
+      }
+    }
+    // 2. Write modified and newly created files
+    for (const item of results) {
+      if (item.status === 'created' || item.status === 'modified') {
+        fs.mkdirSync(path.dirname(item.filePath), { recursive: true });
+        fs.writeFileSync(item.filePath, item.after, 'utf8');
+      }
+    }
+  }
+
+  // Persist content-hash cache for clean files when `--cache` is enabled
+  if (useCache && !hasCrossFileRules) {
+    const nextCacheFiles = { ...diskCache };
+    for (const filePath of initialFiles) {
+      const finalSource = workingContents.get(filePath);
+      if (typeof finalSource === 'string') {
+        const before = originalContents.get(filePath);
+        if (params.write || finalSource === before) {
+          nextCacheFiles[filePath] = sha256(finalSource);
+        }
+      }
+    }
+    try {
+      fs.writeFileSync(
+        cacheFilePath,
+        JSON.stringify({ signature: pipelineSignature, files: nextCacheFiles }, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore cache write errors on read-only filesystems
+    }
+  }
+
+  let errorLogPath = null;
+  const errorLogSetting = params.errorLog ?? config.errorLog ?? false;
+  if (errors.length > 0 && errorLogSetting) {
+    const resolvedLogPath =
+      typeof errorLogSetting === 'string'
+        ? path.resolve(configDir, errorLogSetting)
+        : path.join(configDir, 'codemod-errors.log');
+    errorLogPath = writeErrorLog(resolvedLogPath, errors);
+  }
+
   return {
     write: Boolean(params.write),
     flavor,
     framework,
-    scannedCount: files.length,
+    scannedCount: initialFiles.length,
+    cachedSkipCount: skippedByCache.size,
     changedCount: results.length,
     activeRules: activeRules.map((r) => r.codemod.name),
     skippedRules,
+    errors,
+    errorLogPath,
     results,
   };
+}
+
+/**
+ * Write structured failure details to `codemod-errors.log` and return the path written.
+ */
+export function writeErrorLog(logFilePath, errors) {
+  const absLog = path.resolve(logFilePath);
+  const header = [
+    `# Refactor Codemodes Error Log`,
+    `# Generated: ${new Date().toISOString()}`,
+    `# Total Errors: ${errors.length}`,
+    '',
+  ].join('\n');
+
+  const body = errors
+    .map((e, idx) => {
+      const loc = e.relativePath || e.filePath || '(project-level hook)';
+      return [
+        `[${idx + 1}] Rule: ${e.rule} (${e.phase})`,
+        `    File: ${loc}`,
+        `    Time: ${e.timestamp}`,
+        `    Error: ${e.message}`,
+        `    Stack:`,
+        String(e.stack)
+          .split('\n')
+          .map((line) => `      ${line}`)
+          .join('\n'),
+      ].join('\n');
+    })
+    .join('\n\n' + '-'.repeat(72) + '\n\n');
+
+  fs.mkdirSync(path.dirname(absLog), { recursive: true });
+  fs.writeFileSync(absLog, `${header}${body}\n`, 'utf8');
+  return absLog;
 }

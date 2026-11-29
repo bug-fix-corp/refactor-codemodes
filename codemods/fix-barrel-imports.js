@@ -363,6 +363,7 @@ export default {
   name: 'fix-barrel-imports',
   description:
     'Recursively resolves barrel re-exports across the project and rewrites imports to direct source files',
+  crossFile: true,
   flavors: ['vanilla', 'esm', 'typescript'],
   frameworks: ['*'],
   defaultOptions: {

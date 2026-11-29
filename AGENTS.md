@@ -18,13 +18,15 @@ export default {
   name: 'my-rule-name',
   description: 'Concise description shown in `npm run refactor:list`',
 
-  // Optional profile constraints ('*' = all; flavors: 'vanilla' | 'esm' | 'commonjs' | 'typescript'; frameworks: 'none' | 'react' | 'vue' | 'svelte' | 'node')
+  // Optional profile constraints ('*' = all; flavors: 'vanilla' | 'esm' | 'commonjs' | 'typescript'; frameworks: 'none' | 'lit' | 'react' | 'vue' | 'svelte' | 'node')
   flavors: ['*'],
   frameworks: ['*'],
+  crossFile: false, // Set `true` if rule inspects or mutates multiple files via `project`
   defaultOptions: {},
 
-  // Optional hook called once before iterating files
+  // Optional lifecycle hooks called once per pipeline stage (`project` supports createFile, writeFile, moveFile, deleteFile, resolveImport, toImportPath)
   setup({ options, api, project }) {},
+  teardown({ options, api, project }) {},
 
   // Transform a single file; return modified string or original `source`
   transform({ filePath, source, options = {}, api, project }) {

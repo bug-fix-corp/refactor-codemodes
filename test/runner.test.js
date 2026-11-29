@@ -96,4 +96,46 @@ describe('Rails-style codemod runner', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('isolates failed files without aborting valid files and writes codemod-errors.log', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codemod-errlog-'));
+    try {
+      const brokenFile = path.join(tmpDir, 'broken.js');
+      const validFile = path.join(tmpDir, 'valid.js');
+      const brokenSrc = 'const x = a && && ???;\n';
+      fs.writeFileSync(brokenFile, brokenSrc);
+      fs.writeFileSync(validFile, 'export const v = a && a.b && a.b.c;\n');
+
+      const summary = await runCodemods({
+        config: {
+          target: '.',
+          rules: {
+            'optional-chaining': { enabled: true },
+          },
+        },
+        configDir: tmpDir,
+        codemodsDir: CODEMODS_DIR,
+        errorLog: 'codemod-errors.log',
+        write: true,
+        color: false,
+      });
+
+      // Valid file succeeded, broken file stayed untouched
+      assert.equal(summary.changedCount, 1);
+      assert.equal(fs.readFileSync(validFile, 'utf8'), 'export const v = a?.b?.c;\n');
+      assert.equal(fs.readFileSync(brokenFile, 'utf8'), brokenSrc);
+
+      // Error captured and persisted to codemod-errors.log
+      assert.equal(summary.errors.length, 1);
+      assert.equal(summary.errors[0].rule, 'optional-chaining');
+      assert.equal(summary.errors[0].relativePath, 'broken.js');
+      assert.ok(summary.errorLogPath && fs.existsSync(summary.errorLogPath));
+
+      const logContent = fs.readFileSync(summary.errorLogPath, 'utf8');
+      assert.ok(logContent.includes('Rule: optional-chaining (transform)'));
+      assert.ok(logContent.includes('File: broken.js'));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
