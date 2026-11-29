@@ -1,6 +1,6 @@
 {
   "name": "refactor-codemodes",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Rails-style declarative AST codemod runner for refactoring JavaScript and TypeScript projects",
   "type": "module",
   "main": "./src/index.js",
