@@ -1,0 +1,65 @@
+{
+  "name": "refactor-codemodes",
+  "version": "0.1.0",
+  "description": "Rails-style declarative AST codemod runner for refactoring JavaScript and TypeScript projects",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "refactor-codemodes": "./bin/cli.js",
+    "codemod": "./bin/cli.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "codemods/",
+    "codemods.config.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "init:config": "node ./bin/cli.js init",
+    "refactor": "node ./bin/cli.js",
+    "refactor:write": "node ./bin/cli.js --write",
+    "refactor:list": "node ./bin/cli.js --list",
+    "test": "node --test test/*.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "keywords": [
+    "codemod",
+    "codemodes",
+    "refactoring",
+    "ast",
+    "recast",
+    "babel",
+    "javascript",
+    "typescript",
+    "barrel-imports",
+    "optional-chaining"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bug-fix-corp/refactor-codemodes.git"
+  },
+  "homepage": "https://github.com/bug-fix-corp/refactor-codemodes#readme",
+  "bugs": {
+    "url": "https://github.com/bug-fix-corp/refactor-codemodes/issues"
+  },
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@babel/parser": "^8.1.3",
+    "@babel/traverse": "^8.1.4",
+    "@babel/types": "^8.1.3",
+    "recast": "^0.24.3"
+  }
+}
